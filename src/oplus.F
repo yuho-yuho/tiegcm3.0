@@ -11,6 +11,12 @@
 #include <VT.inc>
 #endif
 !
+      use params_module,only: rp
+! 01/2026 jyh: add mage_coupling_module for time-dependent O+ flux from files
+#ifdef GAMERA
+      use mage_coupling_module,only: read_opflux_at_time,
+     |  merge_opflux_hemispheres,opflx_files_read
+#endif
       implicit none
 !
 ! 2024/09 Haonan Wu: rewrite the whole oplus module
@@ -18,7 +24,58 @@
 ! this will speed up the model a little
 ! when the number of O+ sub-cycling is large
 !
+      real(rp),parameter :: mp = 1.6726e-24 ! proton mass (g)
+!
+! Storage for custom O+ upper boundary flux (optional)
+      logical :: use_custom_opflux = .false.
+      character(len=256) :: custom_opflux_file = ''
+      real(rp),allocatable :: custom_flux_map(:,:)
+      integer :: custom_nlon = 0, custom_nlat = 0
+      real(rp),parameter :: opflux_ut_step_deg = 2.5_rp
+!
+! Time-dependent O+ flux from mage_coupling (jyh, 01/2026)
+      logical :: use_timedep_opflux = .true.
+!
       contains
+!-----------------------------------------------------------------------
+      subroutine update_opflux_from_files()
+!
+! Read time-dependent O+ flux from files via mage_coupling_module
+! This is called automatically at each timestep to update flux boundary condition
+! Gets current time from init_module automatically
+! jyh, 01/2026
+!
+#ifdef GAMERA
+      use params_module,only: nlon,nlat
+      use mpi_module,only: mytid
+      use init_module,only: iyear,iday,secs
+      
+      integer,dimension(4) :: modeltime
+      integer :: ihour, imin
+      
+      if (.not. use_timedep_opflux) return
+      
+      ! Get current model time from init_module
+      ! secs is seconds of day, convert to hour and minute
+      ihour = int(secs / 3600.0)
+      imin = int((secs - ihour*3600.0) / 60.0)
+      
+      modeltime(1) = iyear
+      modeltime(2) = iday
+      modeltime(3) = ihour
+      modeltime(4) = imin
+      
+      ! Read O+ flux files for current model time
+      ! Grid: 288 lons x 72 lats (per hemisphere)
+      call read_opflux_at_time(modeltime, 288, 72)
+      
+      if (mytid == 0) then
+!        write(*,*) "[O+ FLUX] Time-dependent flux update completed"
+!        write(*,*) "[O+ FLUX]   Model time: ", modeltime
+      endif
+#endif
+      
+      end subroutine update_opflux_from_files
 !-----------------------------------------------------------------------
       subroutine oplus(tn,te,ti,o2,o1,he,n2,n2d,ne,un,vn,w,ui,vi,wi,
      |  xnmbar,scht,op,optm1,opout,optm1out,xiop2p,xiop2d,Fe,Fn,
@@ -28,7 +85,6 @@
 ! Outputs are opout, optm1out, xiop2p, xiop2d, Fe, and Fn,
 ! all other args are input.
 !
-      use params_module,only: rp
       use input_module,only: nstep_sub
       use mpi_module,only: mp_polelats_f3d,mp_bndlats_f3d,mp_bndlons_f3d
       use addfld_module,only: addfld
@@ -77,6 +133,11 @@
 ! Number of pressure levels (this will equal nlevp1):
       nlevs = lev1-lev0+1 ! for bndlons calls
 !
+! Automatically update O+ flux from time-dependent files (jyh, 01/2026)
+#ifdef GAMERA
+      call update_opflux_from_files()
+#endif
+!
       call prep_oplus(tn,te,ti,
      |  o2,o1,he,n2,n2d,ne,un,vn,w,wi,xnmbar,scht,
      |  dvb,ubcrhs,lbcrhs,tp,dj,bdotu,xiop2p,xiop2d,
@@ -104,7 +165,7 @@
      |    lev0,lev1,lon0,lon1,lat0,lat1)
 !
         if (istep == nstep_sub)
-     |    call calc_terms(xnmbar,diffj,Fe,Fn,
+     |    call calc_terms(xnmbar,dj,diffj,Fe,Fn,
      |    opout_sub,optm1_smooth,op_prod,op_loss,
      |    diffexp,diffp,diffq,diffr,
      |    vdotn_h,driftp,driftq,driftr,
@@ -175,7 +236,7 @@
 !
 ! Calculate terms that do not change with O+ sub-cycling
 !
-      use params_module,only: nlonp4,dz,zpmid,spval,rp
+      use params_module,only: nlon,nlat,nlonp4,dz,zpmid,spval
       use cons_module,only: rmass_op,gask,grav,re,cs,dphi,dlamda,
      |  boltz,dtx2inv,pi,dtr,rmassinv_o2,rmassinv_o1,
      |  rmassinv_he,rmassinv_n2,rmassinv_n2d
@@ -191,7 +252,7 @@
      |  rk21,rk22,rk23,rk24,rk25,rk26,rk27
       use magfield_module,only: bx,by,bz,bmod2, ! (nlonp4,-1:nlat+2)
      |  rlatm
-      use mpi_module,only: mp_periodic_f2d,
+      use mpi_module,only: mytid,mp_periodic_f2d,
      |  mp_polelats_f3d,mp_bndlats_f3d,mp_bndlons_f3d
       use addfld_module,only: addfld
       use diags_module,only: mkdiag_BXYZ,mkdiag_BMAG
@@ -238,15 +299,15 @@
       real(rp),parameter ::
      |  phid =  2.0e8,
      |  phin = -2.0e8,
-     |  ppolar = 0.,
-     |  mp = 1.6726e-24 ! proton mass (g)
-      integer :: k,i,lat,lonbeg,lonend,nlevs
+     |  ppolar = 0.
+      integer :: k,i,lat,lonbeg,lonend,nlevs,ncount
       real(rp) :: a,djmin,gmr
       real(rp),dimension(lon0:lon1,lat0:lat1) ::
      |  phi,   opflux, ! upward number flux of O+ (returned by sub oplus_flux) (t7)
      |  dbxdx, dbycdy, ! lon/lat derivatives of unit vector B
      |  dvb_h,         ! horizontal divergence of unit vector B
-     |  ubca,  ubcb    ! O+ upper boundary condition (were t2,t3)
+     |  ubca,  ubcb,   ! O+ upper boundary condition (were t2,t3)
+     |  opflux_merged  ! Merged N/S O+ flux (jyh, 01/2026)
       real(rp),dimension(lev0:lev1,lon0:lon1,lat0:lat1) ::
      |  bdotdh_djbz,   ! (B(H).DEL(H))(D*BZ)
      |  hdz,hdzi,      ! was s15
@@ -273,31 +334,81 @@
 ! Calculate O+ number flux in opflux for sub oplus (was sub opflux).
 !
 ! Change upper boundary flux as electron heat flux in settei
-      do lat=lat0,lat1
-        do i=lon0,lon1
-          if (abs(rlatm(i,lat)) >= pi/4.5) then
-            a = 1.
-          elseif (abs(rlatm(i,lat)) <= pi/18.) then
-            a = 0.
-          else
-            a = .5*(1.-cos(abs(rlatm(i,lat))*6.-pi/3.))
-          endif
+#ifdef GAMERA
+      if (use_timedep_opflux .and. opflx_files_read) then
+        call merge_opflux_hemispheres(opflux_merged, 
+     |    lon0, lon1, lat0, lat1, nlon, nlat)
+        
+        do lat=lat0,lat1
+          do i=lon0,lon1
+            if (abs(rlatm(i,lat)) >= pi/4.5) then
+              a = 1.
+            elseif (abs(rlatm(i,lat)) <= pi/18.) then
+              a = 0.
+            else
+              a = .5*(1.-cos(abs(rlatm(i,lat))*6.-pi/3.))
+            endif
+
+            if (chi(i,lat) >= 100.*dtr) then
+              phi(i,lat) = phin
+            elseif (chi(i,lat) <= 80.*dtr) then
+              phi(i,lat) = phid
+            else
+              phi(i,lat) = .5*(phid+phin+(phid-phin)*
+     |                     cos(chi(i,lat)*9.))
+            endif
+
+            opflux(i,lat) = phi(i,lat)*a
+
+            if (abs(rlatm(i,lat)) >= pi/3.)
+     |        opflux(i,lat) = opflux(i,lat)+ppolar
+          enddo
+        enddo
+        
+        if (mytid == 0) write(*,*) "[HIDRA] opflux_merged min/max=",
+     |    minval(opflux_merged), maxval(opflux_merged)
+        
+        ncount = 0
+        do lat=lat0,lat1
+          do i=lon0,lon1
+            if (opflux_merged(i,lat) /= 0.0_rp) then
+              opflux(i,lat) = opflux_merged(i,lat) ! not sure why looks like TIEGCM + HIDRA
+              ncount = ncount + 1
+            endif
+          enddo
+        enddo
+        
+        if (mytid == 0 .or. mytid == 100) write(*,*) 
+     |    "[HIDRA] Task",mytid,"replaced",ncount,"points with HIDRA"
+      else
+#endif
+        do lat=lat0,lat1
+          do i=lon0,lon1
+            if (abs(rlatm(i,lat)) >= pi/4.5) then
+              a = 1.
+            elseif (abs(rlatm(i,lat)) <= pi/18.) then
+              a = 0.
+            else
+              a = .5*(1.-cos(abs(rlatm(i,lat))*6.-pi/3.))
+            endif
 !
-          if (chi(i,lat) >= 100.*dtr) then
-            phi(i,lat) = phin
-          elseif (chi(i,lat) <= 80.*dtr) then
-            phi(i,lat) = phid
-          else
-            phi(i,lat) = .5*(phid+phin+(phid-phin)*cos(chi(i,lat)*9.))
-          endif
+            if (chi(i,lat) >= 100.*dtr) then
+              phi(i,lat) = phin
+            elseif (chi(i,lat) <= 80.*dtr) then
+              phi(i,lat) = phid
+            else
+              phi(i,lat) = .5*(phid+phin+(phid-phin)*cos(chi(i,lat)*9.))
+            endif
 !
-          opflux(i,lat) = phi(i,lat)*a
-!
-! Add ppolar if magnetic latitude >= 60 degrees:
-          if (abs(rlatm(i,lat)) >= pi/3.)
-     |      opflux(i,lat) = opflux(i,lat)+ppolar
-        enddo ! i=lon0,lon1
-      enddo ! lat=lat0,lat1
+            opflux(i,lat) = phi(i,lat)*a
+
+            if (abs(rlatm(i,lat)) >= pi/3.)
+     |        opflux(i,lat) = opflux(i,lat)+ppolar
+          enddo
+        enddo
+#ifdef GAMERA
+      endif
+#endif
 !
 !     call addfld('OPFLUX',' ',' ',opflux,
 !    |  'lon',lon0,lon1,'lat',lat0,lat1,0)
@@ -317,8 +428,8 @@
      |       cs(lat-1)*by(i,lat-1))/(2.*dphi)
           dvb_h(i,lat) = (dbxdx(i,lat)+dbycdy(i,lat))/(re*cs(lat))
           dvb(i,lat) = dvb_h(i,lat)+2.*bz(i,lat)/re
-        enddo ! i=lonbeg,lonend
-      enddo ! lat=lat0,lat1
+        enddo
+      enddo
 !
       call mp_periodic_f2d(dvb(lon0:lon1,lat0:lat1),
      |  lon0,lon1,lat0,lat1,1)
@@ -331,6 +442,7 @@
       call mkdiag_BXYZ('BZ',bz(lon0:lon1,lat0:lat1),lon0,lon1,lat0,lat1)
       call mkdiag_BMAG('BMAG',bmod2(lon0:lon1,lat0:lat1),
      |  lon0,lon1,lat0,lat1)
+!
 !
       do lat=lat0-2,lat1+2
         do i=lon0-2,lon1+2
@@ -395,9 +507,9 @@
             do k=lev0,lev1
               djmin = opdiffcap/(1+exp(opdiffrate*(zpmid(k)-opdifflev)))
               if (dj(k,i,lat) > djmin) dj(k,i,lat) = djmin
-            enddo ! k=lev0,lev1
-          enddo ! i=lon0-2,lon1+2
-        enddo ! lat=lat0-2,lat1+2
+            enddo
+          enddo
+        enddo
       endif
 !
       do lat=lat0,lat1
@@ -640,7 +752,6 @@
 !
 ! Shapiro smoother for O+
 !
-      use params_module,only: rp
       use cons_module,only: shapiro
       use input_module,only: nstep_sub
       use addfld_module,only: addfld
@@ -716,7 +827,7 @@
 ! Outputs are opout, diffj, diffexp, vdotn_h, bdotdh_bvel,
 ! all other args are input.
 !
-      use params_module,only: nlonp4,dz,rp
+      use params_module,only: nlonp4,dz
       use cons_module,only: rmass_op,gask,grav,re,cs,dphi,dlamda,dtx2inv
       use input_module,only: nstep_sub
       use magfield_module,only: bz,bmod2 ! (nlonp4,-1:nlat+2)
@@ -968,7 +1079,7 @@
 ! Post-processing time smoothing.
 ! This is called after filter_op
 !
-      use params_module,only: zpmid,spval,rp  ! for O+ minimum
+      use params_module,only: zpmid,spval  ! for O+ minimum
       use cons_module,only: rtd,dtsmooth,dtsmooth_div2
       use input_module,only: opfloor,oprate,oplev,oplatwidth
       use magfield_module,only: rlatm
@@ -1068,7 +1179,6 @@
 !-----------------------------------------------------------------------
       subroutine bdotdh(phij,ans,lev0,lev1,lon0,lon1,lat0,lat1)
 !
-      use params_module,only: rp
       use cons_module,only: re,dphi,dlamda,cs
       use magfield_module,only: bx,by
 !
@@ -1104,7 +1214,7 @@
 !
       end subroutine bdotdh
 !-----------------------------------------------------------------------
-      subroutine calc_terms(xnmbar,diffj,Fe,Fn,
+      subroutine calc_terms(xnmbar,dj,diffj,Fe,Fn,
      |  opout,optm1_smooth,op_prod,op_loss,
      |  diffexp,diffp,diffq,diffr,
      |  vdotn_h,driftp,driftq,driftr,
@@ -1114,8 +1224,7 @@
 ! Post-processing diagnostic term analysis.
 ! This is called only at the last sub-cycling step
 !
-      use params_module,only: rp
-      use cons_module,only: rmass_op,dtx2inv
+      use cons_module,only: boltz,dtx2inv
       use input_module,only: nstep_sub
       use magfield_module,only: dipmag,sndec,csdec
       use addfld_module,only: addfld
@@ -1129,7 +1238,9 @@
 ! Input fields (full 3d task subdomain):
       real(rp),dimension(lev0:lev1,lon0-2:lon1+2,lat0-2:lat1+2),
      |  intent(in) ::
-     |  xnmbar,diffj,
+     |  xnmbar,
+     |  dj,           ! diffusion coefficients
+     |  diffj,        ! (D/(H*DZ)*2.*TP+M*G/R)*N(O+)
      |  opout,        ! O+ output for next timestep
      |  optm1_smooth, ! op at time n-1, with shapiro smoother (was s1)
      |  op_prod,op_loss,
@@ -1142,22 +1253,18 @@
 !
 ! Local:
       integer :: k,i,lat
-      real(rp),dimension(lon0:lon1,lat0:lat1) :: proj_e,proj_n
       real(rp),dimension(lev0:lev1,lon0:lon1,lat0:lat1) ::
-     |  wd,dopdt,op_loss_out,diffsum,driftsum,windsum
+     |  wd,Fa,dopdt,op_loss_out,diffsum,driftsum,windsum
 !
       do lat=lat0,lat1
         do i=lon0,lon1
-          proj_e(i,lat) =
-     |      sin(dipmag(i,lat))*cos(dipmag(i,lat))*sndec(i,lat)
-          proj_n(i,lat) =
-     |      sin(dipmag(i,lat))*cos(dipmag(i,lat))*csdec(i,lat)
-!
           do k=lev0,lev1
-            wd(k,i,lat) = 3.53*1.42E6*rmass_op/
-     |        xnmbar(k,i,lat)*diffj(k,i,lat)
-            Fe(k,i,lat) = wd(k,i,lat)*proj_e(i,lat)
-            Fn(k,i,lat) = wd(k,i,lat)*proj_n(i,lat)
+            wd(k,i,lat) = dj(k,i,lat)*diffj(k,i,lat)*sin(dipmag(i,lat))/
+     |        opout(k,i,lat)
+            Fa(k,i,lat) = 353*boltz*diffj(k,i,lat)*sin(dipmag(i,lat))/
+     |        (367*mp*xnmbar(k,i,lat))
+            Fe(k,i,lat) = Fa(k,i,lat)*cos(dipmag(i,lat))*sndec(i,lat)
+            Fn(k,i,lat) = Fa(k,i,lat)*cos(dipmag(i,lat))*csdec(i,lat)
 !
             dopdt(k,i,lat) = dtx2inv*nstep_sub*
      |        (opout(k,i,lat)-optm1_smooth(k,i,lat))
@@ -1180,10 +1287,12 @@
           enddo ! k=lev0+1,lev1-1
         enddo ! i=lon0,lon1
 !
-!       call addfld('PARDRAG_U','','',Fe(:,lon0:lon1,lat),
-!    |    'lev',lev0,lev1,'lon',lon0,lon1,lat)
-!       call addfld('PARDRAG_V','','',Fn(:,lon0:lon1,lat),
-!    |    'lev',lev0,lev1,'lon',lon0,lon1,lat)
+        call addfld('PARVEL','','',wd(:,lon0:lon1,lat),
+     |    'lev',lev0,lev1,'lon',lon0,lon1,lat)
+        call addfld('PARDRAG_U','','',Fe(:,lon0:lon1,lat),
+     |    'lev',lev0,lev1,'lon',lon0,lon1,lat)
+        call addfld('PARDRAG_V','','',Fn(:,lon0:lon1,lat),
+     |    'lev',lev0,lev1,'lon',lon0,lon1,lat)
         call addfld('DOPDT','O+ changing rate','cm-3s-1',
      |    dopdt(:,:,lat),'lev',lev0,lev1,'lon',lon0,lon1,lat)
         call addfld('OP_PROD','O+ production','cm-3s-1',
@@ -1210,7 +1319,7 @@
 !
 ! Filter updated O+. This is called once per timestep.
 !
-      use params_module,only: nlonp4,rp
+      use params_module,only: nlonp4
       use mpi_module,only: mytidi,mp_gatherlons_f3d,mp_scatterlons_f3d
 !
 ! Args:
@@ -1293,4 +1402,105 @@
 !
       end subroutine filter_op
 !-----------------------------------------------------------------------
+      subroutine read_custom_opflux(nlon,nlat)
+!
+! Read custom O+ upper boundary flux map from a binary or text file.
+! Allocates and populates the module-level custom_flux_map array.
+!
+      implicit none
+      integer,intent(in) :: nlon,nlat
+      integer :: i,lat,ios,iunit
+      character(len=256) :: filename
+!
+      if (.not.use_custom_opflux) return
+!
+      filename = trim(custom_opflux_file)
+      if (len_trim(filename) == 0) then
+        write(6,'(a)') 'ERROR: use_custom_opflux=.true. but '//
+     |    'custom_opflux_file is empty'
+        stop
+      endif
+!
+      if (.not.allocated(custom_flux_map))
+     |  allocate(custom_flux_map(nlon,nlat))
+!
+! Open and read flux map (assumes binary format: nlon*nlat reals)
+! If your file is in a different format (e.g., NetCDF, HDF5, ASCII),
+! you may need to modify this section.
+!
+      iunit = 77
+      open(unit=iunit,file=trim(filename),
+     |  form='unformatted',status='old',action='read',iostat=ios)
+      if (ios /= 0) then
+        write(6,'(a,i5)') 'ERROR: Cannot open custom flux file: '//
+     |    trim(filename)//', iostat=',ios
+        stop
+      endif
+!
+      read(iunit,iostat=ios) custom_flux_map
+      if (ios /= 0) then
+        write(6,'(a,i5)') 'ERROR: Cannot read custom flux file: '//
+     |    trim(filename)//', iostat=',ios
+        close(iunit)
+        stop
+      endif
+      close(iunit)
+!
+      write(6,'(a)') 'Successfully read custom O+ upper flux from: '//
+     |  trim(filename)
+      write(6,'(a,2e12.4)') '  Flux range: min=',
+     |  minval(custom_flux_map),' max=',maxval(custom_flux_map)
+!
+      end subroutine read_custom_opflux
+!-----------------------------------------------------------------------
+      subroutine rotate_custom_opflux_by_deg(angle_deg)
+!
+! Rotate the module-level `custom_flux_map` eastward by `angle_deg` degrees.
+! Positive `angle_deg` shifts pattern east (increasing longitude index).
+!
+      use cons_module,only: dlamda,pi
+      implicit none
+      real(rp),intent(in) :: angle_deg
+      integer :: shift, i, j, k, i0
+      real(rp),allocatable :: tmap(:,:)
+      real(rp) :: dlon_deg
+
+      if (.not.allocated(custom_flux_map)) return
+      if (custom_nlon <= 0) return
+
+      dlon_deg = dlamda * 180.0_rp / pi
+      shift = nint(angle_deg / dlon_deg) ! number of longitude indices
+      if (shift == 0) return
+
+      shift = mod(shift, custom_nlon)
+      allocate(tmap(custom_nlon,custom_nlat))
+      do j = 1, custom_nlat
+        do i = 1, custom_nlon
+          i0 = i - shift
+          if (i0 < 1) i0 = i0 + custom_nlon
+          tmap(i,j) = custom_flux_map(i0,j)
+        end do
+      end do
+      custom_flux_map = tmap
+      deallocate(tmap)
+      return
+      end subroutine rotate_custom_opflux_by_deg
+
+      subroutine rotate_custom_opflux_utstep(nsteps)
+!
+! Convenience: rotate by `nsteps` of the UT 10-minute step (2.5 deg per step).
+!
+      implicit none
+      integer, intent(in), optional :: nsteps
+      integer :: ns
+
+      if (present(nsteps)) then
+        ns = nsteps
+      else
+        ns = 1
+      end if
+      call rotate_custom_opflux_by_deg(opflux_ut_step_deg * 
+     |  real(ns,kind=rp))
+      end subroutine rotate_custom_opflux_utstep
+
       end module oplus_module
